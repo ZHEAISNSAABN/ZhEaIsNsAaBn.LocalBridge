@@ -6,9 +6,20 @@ contains `.git`); the bridge never descends on its own.
 
 ## Run
 
+Generate bridge.json from a parent folder (finds every project with .git,
+backs up any existing config):
+
+```
+python make_bridge_config.py D:\Workspaces\ACIGNewWorld\GeneralClaimsProjs
+```
+
+Then start the bridge:
+
 ```
 python localbridge_git_lite.py --config bridge.json --bind 100.99.1.105 --port 8765 --allow 100.83.113.99
 ```
+
+See SETUP.md for the one-paste home-PC setup.
 
 Or without a config file:
 
