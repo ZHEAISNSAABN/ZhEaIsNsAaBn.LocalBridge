@@ -1,4 +1,4 @@
-# LocalBridge git-lite v0.4.0 — multi-root
+# LocalBridge git-lite v0.5.0 — multi-root
 
 One root per project folder. A parent folder holding several projects
 gets one root entry per project (each path points at the folder that
@@ -36,13 +36,20 @@ in bridge.json, restart the service, and `GET /health` lists them all.
 - `GET /repos` — per-root exists/isGit/branch/head
 - `GET /git/status?root=<id>`
 - `GET /git/log?root=<id>&n=5&rev=HEAD`
-- `GET /git/show?root=<id>&rev=HEAD&mode=stat|name`
-- `GET /git/diff?root=<id>&mode=stat|name|full&scope=worktree|staged|both`
+- `GET /git/show?root=<id>&rev=HEAD&mode=stat|name|patch[&path=<rel>]` — patch returns the commit's unified diff line-by-line; optional `path` filters to one file or folder
+- `GET /git/diff?root=<id>&mode=stat|name|patch|full&scope=worktree|staged|both[&path=<rel>]` — `patch` (alias `full`) returns the working-tree/staged unified diff
+
+Patch safety (both endpoints): secret-denied paths (including rename sources)
+are excluded and listed in `excludedSecretFiles`; each remaining file's patch
+is scanned and secret-looking content is excluded into `deniedContentFiles`;
+output is capped at 64 KB with an explicit `truncated` flag. Revs are
+validated and resolved to a commit before use; path filters must be plain
+repo-relative paths (no `..`, no pathspec magic, secret paths refused).
 - `GET /git/ls-files?root=<id>` — tracked files with mode + size
 - `POST /git/check-ignore?root=<id>` body `{"paths": [...]}` — subset matched by any .gitignore (root + nested)
 - `GET /git/file?root=<id>&path=<rel>` — read one text file (secret-denied paths and secret-looking content refused, 256 KB cap, no path escape)
 
-Safety unchanged from v0.3.0: tailnet bind only, source-IP allowlist,
+Safety unchanged from v0.4.0: tailnet bind only, source-IP allowlist,
 kill switch (`--disabled` / `LOCALBRIDGE_ENABLED=0`), secret path/content
 denials, output caps, audit lines without file contents. Read-only: no
 endpoint writes to any repo.

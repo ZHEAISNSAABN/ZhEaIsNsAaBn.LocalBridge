@@ -8,9 +8,9 @@ Endpoints (multi-root: ?root=<id> selects the configured project):
   GET /health
   GET /repos
   GET /git/status?root=generalclaims
-  GET /git/diff?root=generalclaims&mode=stat|name|full&scope=worktree|staged|both
+  GET /git/diff?root=generalclaims&mode=stat|name|patch|full&scope=worktree|staged|both[&path=<rel>]
   GET /git/log?root=generalclaims&n=5&rev=HEAD
-  GET /git/show?root=generalclaims&rev=HEAD&mode=stat|name
+  GET /git/show?root=generalclaims&rev=HEAD&mode=stat|name|patch[&path=<rel>]
   GET /git/ls-files?root=generalclaims
   POST /git/check-ignore?root=generalclaims  {"paths": ["a/b", ...]}
   GET /git/file?root=generalclaims&path=.gitignore
@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 LOG_MAX_N = 20
 LOG_BODY_MAX_CHARS = 2000
 REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
@@ -61,6 +61,7 @@ SECRET_CONTENT_RE = re.compile(
 )
 STATUS_MAX_FILES = 500
 DIFF_MAX_BYTES = 65536
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GIT_TIMEOUT_SECONDS = 20
 
 
@@ -254,6 +255,17 @@ class GitBridge:
             "files": entries,
         }
 
+    def resolve_commit(self, root: Path, rev: str) -> str:
+        if not REV_RE.match(rev) or ".." in rev or rev.startswith("-"):
+            raise BridgeError(400, "bad_rev", "rev must be a plain ref or hash")
+        try:
+            return self.run_git(
+                root, ["rev-parse", "--verify", "--quiet", "--end-of-options",
+                       f"{rev}^{{commit}}"], timeout=10
+            ).strip()
+        except BridgeError:
+            raise BridgeError(400, "bad_rev", f"rev does not resolve to a commit: {rev}")
+
     def log(self, root_id: str | None, n_raw: str | None, rev_raw: str | None) -> dict:
         root_id, root = self.require_root(root_id)
         try:
@@ -263,12 +275,10 @@ class GitBridge:
         if n < 1 or n > LOG_MAX_N:
             raise BridgeError(400, "bad_n", f"n must be between 1 and {LOG_MAX_N}")
         rev = rev_raw or "HEAD"
-        if not REV_RE.match(rev) or ".." in rev:
-            raise BridgeError(400, "bad_rev", "rev must be a plain ref or hash")
-        self.run_git(root, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], timeout=10)
+        commit = self.resolve_commit(root, rev)
         fmt = "%H%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b%x1e"
         raw = self.run_git(
-            root, ["log", f"-n{n}", "--no-color", f"--format={fmt}", rev, "--", "."]
+            root, ["log", f"-n{n}", "--no-color", f"--format={fmt}", commit, "--", "."]
         )
         commits: list[dict] = []
         for record in raw.split("\x1e"):
@@ -295,21 +305,19 @@ class GitBridge:
             )
         return {"rootId": root_id, "rev": rev, "count": len(commits), "commits": commits}
 
-    def show(self, root_id: str | None, rev_raw: str | None, mode: str) -> dict:
+    def show(self, root_id: str | None, rev_raw: str | None, mode: str,
+             path_filter: str | None = None) -> dict:
         root_id, root = self.require_root(root_id)
-        if mode not in {"stat", "name"}:
-            raise BridgeError(400, "bad_mode", "mode must be stat or name")
+        if mode not in {"stat", "name", "patch"}:
+            raise BridgeError(400, "bad_mode", "mode must be stat, name, or patch")
         rev = rev_raw or "HEAD"
-        if not REV_RE.match(rev) or ".." in rev:
-            raise BridgeError(400, "bad_rev", "rev must be a plain ref or hash")
-        commit = self.run_git(
-            root, ["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], timeout=10
-        ).strip()
+        commit = self.resolve_commit(root, rev)
         parents = self.run_git(
             root, ["rev-list", "--parents", "-n", "1", commit], timeout=10
         ).split()
         parent = parents[1] if len(parents) > 1 else None
-        range_args = [f"{parent}..{commit}"] if parent else [commit]
+        range_args = [f"{parent}..{commit}"] if parent else [EMPTY_TREE, commit]
+        wanted = validate_path_filter(path_filter)
         name_raw = self.run_git(
             root, ["diff", "--name-status", "--no-color", *range_args, "--", "."]
         )
@@ -319,7 +327,11 @@ class GitBridge:
                 continue
             parts = line.split("\t")
             path = parts[-1]
-            item = {"status": parts[0], "path": path, "denied": is_secret_path(path)}
+            if wanted and not path_matches(path, wanted) and not (
+                    len(parts) >= 3 and path_matches(parts[1], wanted)):
+                continue
+            denied = is_secret_path(path) or (len(parts) >= 3 and is_secret_path(parts[1]))
+            item = {"status": parts[0], "path": path, "denied": denied}
             if len(parts) >= 3:
                 item["fromPath"] = parts[1]
             files.append(item)
@@ -331,47 +343,39 @@ class GitBridge:
             "commit": commit,
             "parent": parent,
             "mode": mode,
+            "path": wanted,
             "files": files,
             "fileCount": len(files),
-        }
-        if mode == "stat":
-            result["stat"] = self.run_git(
-                root, ["diff", "--stat=120", "--summary", "--no-color", *range_args, "--", "."]
-            )
-        return result
-
-    def diff(self, root_id: str | None, mode: str, scope: str) -> dict:
-        root_id, root = self.require_root(root_id)
-        if mode not in {"stat", "name", "full"}:
-            raise BridgeError(400, "bad_mode", "mode must be stat, name, or full")
-        if scope not in {"worktree", "staged", "both"}:
-            raise BridgeError(400, "bad_scope", "scope must be worktree, staged, or both")
-        scopes = ["worktree", "staged"] if scope == "both" else [scope]
-        result: dict = {"rootId": root_id, "mode": mode, "scope": scope, "sections": {}}
-        for one_scope in scopes:
-            result["sections"][one_scope] = self.diff_section(root, one_scope, mode)
-        return result
-
-    def diff_section(self, root: Path, scope: str, mode: str) -> dict:
-        staged = scope == "staged"
-        name_status = self.name_status(root, staged)
-        files = [item["path"] for item in name_status]
-        excluded = [p for p in files if is_secret_path(p)]
-        section: dict = {
-            "files": name_status,
-            "excludedSecretFiles": excluded,
+            "excludedSecretFiles": [f["path"] for f in files if f["denied"]],
             "truncated": False,
         }
-        if mode in {"stat", "name"}:
-            section["stat"] = self.diff_stat(root, staged)
-            return section
+        if mode == "stat":
+            stat_args = ["diff", "--stat=120", "--summary", "--no-color",
+                         *range_args, "--"]
+            stat_args.append(f":(literal){wanted}" if wanted else ".")
+            result["stat"] = self.run_git(root, stat_args)
+        elif mode == "patch":
+            allowed = [f["path"] for f in files if not f["denied"]]
+            patch, denied_content, truncated = self.collect_patch(
+                allowed,
+                lambda path: self.run_git(
+                    root, ["diff", "--no-color", "--unified=3", *range_args,
+                           "--", f":(literal){path}"]),
+            )
+            result["patch"] = patch
+            result["patchBytes"] = len(patch.encode("utf-8", errors="replace"))
+            result["deniedContentFiles"] = denied_content
+            result["truncated"] = truncated
+        return result
 
-        allowed = [p for p in files if not is_secret_path(p)]
+    def collect_patch(self, paths: list[str], fetch) -> tuple[str, list[str], bool]:
+        """Per-file patch assembly: secret-content files excluded, cap + flag."""
         patches: list[str] = []
         denied_content: list[str] = []
         total = 0
-        for path in allowed[:200]:
-            patch = self.file_patch(root, staged, path)
+        truncated = len(paths) > 200
+        for path in paths[:200]:
+            patch = fetch(path)
             if SECRET_CONTENT_RE.search(patch):
                 denied_content.append(path)
                 continue
@@ -380,15 +384,52 @@ class GitBridge:
                 remaining = max(0, DIFF_MAX_BYTES - total)
                 if remaining:
                     patches.append(encoded[:remaining].decode("utf-8", errors="replace"))
-                section["truncated"] = True
+                truncated = True
                 break
             patches.append(patch)
             total += len(encoded)
-        if len(allowed) > 200:
-            section["truncated"] = True
+        return "".join(patches), denied_content, truncated
+
+    def diff(self, root_id: str | None, mode: str, scope: str,
+             path_filter: str | None = None) -> dict:
+        root_id, root = self.require_root(root_id)
+        if mode not in {"stat", "name", "patch", "full"}:
+            raise BridgeError(400, "bad_mode", "mode must be stat, name, patch, or full")
+        wanted = validate_path_filter(path_filter)
+        if scope not in {"worktree", "staged", "both"}:
+            raise BridgeError(400, "bad_scope", "scope must be worktree, staged, or both")
+        scopes = ["worktree", "staged"] if scope == "both" else [scope]
+        result: dict = {"rootId": root_id, "mode": mode, "scope": scope,
+                        "path": wanted, "sections": {}}
+        for one_scope in scopes:
+            result["sections"][one_scope] = self.diff_section(root, one_scope, mode, wanted)
+        return result
+
+    def diff_section(self, root: Path, scope: str, mode: str,
+                     wanted: str | None = None) -> dict:
+        staged = scope == "staged"
+        name_status = self.name_status(root, staged)
+        if wanted:
+            name_status = [i for i in name_status
+                           if path_matches(i["path"], wanted)
+                           or path_matches(i.get("fromPath", ""), wanted)]
+        excluded = [i["path"] for i in name_status if i["denied"]]
+        section: dict = {
+            "files": name_status,
+            "excludedSecretFiles": excluded,
+            "truncated": False,
+        }
+        if mode in {"stat", "name"}:
+            section["stat"] = self.diff_stat(root, staged, wanted)
+            return section
+
+        allowed = [i["path"] for i in name_status if not i["denied"]]
+        patch, denied_content, truncated = self.collect_patch(
+            allowed, lambda path: self.file_patch(root, staged, path))
         section["deniedContentFiles"] = denied_content
-        section["patch"] = "".join(patches)
-        section["patchBytes"] = len(section["patch"].encode("utf-8", errors="replace"))
+        section["patch"] = patch
+        section["patchBytes"] = len(patch.encode("utf-8", errors="replace"))
+        section["truncated"] = truncated
         return section
 
     def name_status(self, root: Path, staged: bool) -> list[dict]:
@@ -404,7 +445,8 @@ class GitBridge:
             parts = line.split("\t")
             status = parts[0]
             path = parts[-1]
-            item = {"status": status, "path": path, "denied": is_secret_path(path)}
+            denied = is_secret_path(path) or (len(parts) >= 3 and is_secret_path(parts[1]))
+            item = {"status": status, "path": path, "denied": denied}
             if len(parts) >= 3:
                 item["fromPath"] = parts[1]
             items.append(item)
@@ -412,18 +454,18 @@ class GitBridge:
                 break
         return items
 
-    def diff_stat(self, root: Path, staged: bool) -> str:
+    def diff_stat(self, root: Path, staged: bool, wanted: str | None = None) -> str:
         args = ["diff", "--stat=120", "--summary", "--no-color"]
         if staged:
             args.append("--cached")
-        args += ["--", "."]
+        args += ["--", f":(literal){wanted}" if wanted else "."]
         return self.run_git(root, args)
 
     def file_patch(self, root: Path, staged: bool, path: str) -> str:
         args = ["diff", "--no-color", "--unified=3"]
         if staged:
             args.append("--cached")
-        args += ["--", path]
+        args += ["--", f":(literal){path}"]
         return self.run_git(root, args)
 
 
@@ -453,6 +495,23 @@ def state_name(xy: str) -> str:
     if xy[0] != " ":
         return "staged"
     return "worktree"
+
+
+def validate_path_filter(raw: str | None) -> str | None:
+    if raw in (None, ""):
+        return None
+    path = raw.replace("\\", "/").strip("/")
+    parts = path.split("/")
+    if (not path or path.startswith(":") or ".." in parts or "." in parts
+            or any(part == "" for part in parts)):
+        raise BridgeError(400, "bad_path", "path must be a plain repo-relative path")
+    if is_secret_path(path):
+        raise BridgeError(403, "denied_path", "path is secret-denied")
+    return path
+
+
+def path_matches(path: str, wanted: str) -> bool:
+    return path == wanted or path.startswith(wanted + "/")
 
 
 def is_secret_path(path: str) -> bool:
@@ -507,6 +566,7 @@ def make_handler(bridge: GitBridge):
                         first(query, "root"),
                         first(query, "rev"),
                         first(query, "mode", "stat") or "stat",
+                        first(query, "path"),
                     )
                 elif parsed.path == "/git/diff":
                     self.require_enabled()
@@ -514,6 +574,7 @@ def make_handler(bridge: GitBridge):
                         first(query, "root"),
                         first(query, "mode", "stat") or "stat",
                         first(query, "scope", "both") or "both",
+                        first(query, "path"),
                     )
                 else:
                     raise BridgeError(404, "not_found", "unknown endpoint")
