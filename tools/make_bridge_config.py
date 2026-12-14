@@ -6,9 +6,9 @@ Scans each parent folder for project folders that contain a .git entry
 folder holding several projects needs no manual config editing.
 
 Usage:
-    python make_bridge_config.py D:\\Workspaces\\ACIGNewWorld\\GeneralClaimsProjs
-    python make_bridge_config.py D:\\Parent1 D:\\Parent2 --depth 2
-    python make_bridge_config.py D:\\Parent --out bridge.json --dry-run
+    python tools/make_bridge_config.py D:\\Workspaces\\ACIGNewWorld\\GeneralClaimsProjs
+    python tools/make_bridge_config.py D:\\Parent1 D:\\Parent2 --depth 2
+    python tools/make_bridge_config.py D:\\Parent --out bridge.json --dry-run
 
 The existing bridge.json (if any) is backed up to bridge.json.bak before
 writing. Root ids are slugified folder names; collisions get -2, -3, ...

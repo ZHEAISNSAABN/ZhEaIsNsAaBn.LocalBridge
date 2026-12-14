@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 LOG_MAX_N = 20
 LOG_BODY_MAX_CHARS = 2000
 REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
@@ -74,10 +74,18 @@ class BridgeError(Exception):
 
 
 class GitBridge:
-    def __init__(self, roots: dict[str, Path], allowed_sources: set[str], enabled: bool):
+    def __init__(self, roots: dict[str, Path], allowed_sources: set[str], enabled: bool,
+                 reviewer=None):
         self.roots = roots
         self.allowed_sources = allowed_sources
         self.enabled = enabled
+        self.reviewer = reviewer
+
+    def require_reviewer(self):
+        if self.reviewer is None:
+            raise BridgeError(503, "reviewer_unavailable",
+                              "reviewer seat is not configured on this bridge")
+        return self.reviewer
 
     def run_git(self, root: Path, args: list[str], timeout: int = GIT_TIMEOUT_SECONDS,
                 stdin_text: str | None = None) -> str:
@@ -576,6 +584,20 @@ def make_handler(bridge: GitBridge):
                         first(query, "scope", "both") or "both",
                         first(query, "path"),
                     )
+                elif parsed.path == "/review/tools":
+                    self.require_enabled()
+                    from .reviewer import TOOL_REGISTRY
+                    payload = {"tools": TOOL_REGISTRY}
+                elif parsed.path == "/review/policy":
+                    self.require_enabled()
+                    payload = bridge.require_reviewer().policy.public()
+                elif parsed.path == "/review/ledger":
+                    self.require_enabled()
+                    try:
+                        limit = int(first(query, "limit", "50") or "50")
+                    except ValueError:
+                        raise BridgeError(400, "bad_limit", "limit must be an integer")
+                    payload = bridge.require_reviewer().read_ledger(limit)
                 else:
                     raise BridgeError(404, "not_found", "unknown endpoint")
                 body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -613,18 +635,47 @@ def make_handler(bridge: GitBridge):
                 self.require_source()
                 parsed = urlparse(self.path)
                 query = parse_qs(parsed.query)
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 1048576:
+                    raise BridgeError(413, "too_large", "request body exceeds 1 MB")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body_in = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    raise BridgeError(400, "bad_json", "body must be JSON")
+                if not isinstance(body_in, dict):
+                    raise BridgeError(400, "bad_json", "body must be a JSON object")
                 if parsed.path == "/git/check-ignore":
                     self.require_enabled()
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length > 1048576:
-                        raise BridgeError(413, "too_large", "request body exceeds 1 MB")
-                    raw = self.rfile.read(length) if length else b"{}"
-                    try:
-                        body_in = json.loads(raw.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
-                        raise BridgeError(400, "bad_json", "body must be JSON")
                     payload = bridge.check_ignore(first(query, "root"),
                                                   body_in.get("paths"))
+                elif parsed.path in ("/review/verify", "/review/pack", "/review/run"):
+                    self.require_enabled()
+                    reviewer = bridge.require_reviewer()
+                    from .reviewer import ORACLE_VERSION_DEFAULT, new_correlation_id
+                    correlation = body_in.get("correlationId") or new_correlation_id()
+                    if not isinstance(correlation, str) or len(correlation) > 64:
+                        raise BridgeError(400, "bad_correlation_id",
+                                          "correlationId must be a short string")
+                    root_id = body_in.get("root") or first(query, "root")
+                    oracle = body_in.get("oracleVersion") or ORACLE_VERSION_DEFAULT
+                    if parsed.path == "/review/verify":
+                        payload = reviewer.verify(root_id, body_in.get("checks"),
+                                                  correlation)
+                    elif parsed.path == "/review/pack":
+                        payload = reviewer.evidence_pack(
+                            root_id, correlation, rev=body_in.get("rev"),
+                            scope=body_in.get("scope") or "both",
+                            oracle_version=oracle)
+                    else:
+                        payload = reviewer.run_review(
+                            root_id, body_in.get("checks"),
+                            rev=body_in.get("rev"),
+                            scope=body_in.get("scope") or "both",
+                            loop_count=body_in.get("loopCount", 0),
+                            oracle_version=oracle,
+                            hassan_minutes=body_in.get("hassanMinutes"),
+                            correlation_id=correlation)
                 else:
                     raise BridgeError(404, "not_found", "unknown endpoint")
                 body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -700,15 +751,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="comma-separated source IPs allowed to call the bridge",
     )
     parser.add_argument("--disabled", action="store_true", help="start with kill switch off")
+    parser.add_argument("--ledger", default=None,
+                        help="append-only reviewer ledger JSONL path "
+                             "(default: review-ledger.jsonl beside the config/cwd)")
     return parser.parse_args(argv)
 
 
-def load_roots(args: argparse.Namespace) -> dict[str, Path]:
-    roots: dict[str, Path] = {}
+def load_config(args: argparse.Namespace) -> dict:
     if args.config:
-        config = json.loads(Path(args.config).read_text(encoding="utf-8"))
-        for entry in config.get("roots", []):
-            roots[str(entry["id"])] = Path(str(entry["path"]))
+        return json.loads(Path(args.config).read_text(encoding="utf-8"))
+    return {}
+
+
+def load_roots(args: argparse.Namespace, config: dict | None = None) -> dict[str, Path]:
+    roots: dict[str, Path] = {}
+    if config is None:
+        config = load_config(args)
+    for entry in config.get("roots", []):
+        roots[str(entry["id"])] = Path(str(entry["path"]))
     for item in args.root or []:
         if "=" in item:
             root_id, _, path = item.partition("=")
@@ -725,8 +785,13 @@ def main(argv: list[str]) -> int:
     args = parse_args(argv)
     allowed = {item.strip() for item in args.allow.split(",") if item.strip()}
     enabled = not args.disabled and os.environ.get("LOCALBRIDGE_ENABLED", "1") != "0"
-    roots = load_roots(args)
+    config = load_config(args)
+    roots = load_roots(args, config)
+    from .reviewer import Policy, Reviewer
+    ledger = Path(args.ledger) if args.ledger else Path(
+        config.get("ledgerPath") or "review-ledger.jsonl")
     bridge = GitBridge(roots, allowed, enabled)
+    bridge.reviewer = Reviewer(bridge, Policy(config.get("reviewer")), ledger)
     server = ThreadingHTTPServer((args.bind, args.port), make_handler(bridge))
     print(
         json.dumps(
