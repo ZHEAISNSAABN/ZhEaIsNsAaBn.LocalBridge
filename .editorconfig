@@ -1,0 +1,21 @@
+# SlopThreshold adoption (zh 2.4.0, full x semi-smelly) - Python repo trim:
+# universal + Python sections only; .NET analyzer severities from the
+# generated pack were removed as inapplicable to this repository.
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+tab_width = 4
+
+[*.{yml,yaml,json,md,toml}]
+indent_size = 2
+
+[*.py]
+indent_size = 4
+max_line_length = 100
