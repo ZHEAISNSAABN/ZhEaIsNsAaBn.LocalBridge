@@ -8,14 +8,14 @@ if (Test-Path ZhEaIsNsAaBn.LocalBridge) { git -C ZhEaIsNsAaBn.LocalBridge pull }
 cd ZhEaIsNsAaBn.LocalBridge
 
 # 2. Generate bridge.json from your parent folder (finds every project with .git)
-python make_bridge_config.py D:\Workspaces\ACIGNewWorld\GeneralClaimsProjs
+python tools/make_bridge_config.py D:\Workspaces\ACIGNewWorld\GeneralClaimsProjs
 
 # 3. Start the bridge
 python localbridge_git_lite.py --config bridge.json --bind 100.99.1.105 --port 8765 --allow 100.83.113.99
 ```
 
 Notes:
-- `make_bridge_config.py` is attached to the chat message (and a push to the
+- `tools/make_bridge_config.py` is in the repo to the chat message (and a push to the
   repo is one tap away). If it is not in the clone yet, save the attached
   file into the `ZhEaIsNsAaBn.LocalBridge` folder before step 2.
 - The generator backs up any existing `bridge.json` to `bridge.json.bak`,

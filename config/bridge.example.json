@@ -1,0 +1,15 @@
+{
+  "enabled": true,
+  "roots": [
+    {"id": "generalclaims", "path": "D:\\Workspaces\\ACIGNewWorld\\GeneralClaimsProjs\\GeneralClaimsOnlineServices"}
+  ],
+  "reviewer": {
+    "enabled": true,
+    "maxOutputBytes": 65536,
+    "maxCheckSeconds": 900,
+    "maxTotalSeconds": 1800,
+    "maxPackBytes": 262144,
+    "disabledChecks": []
+  },
+  "ledgerPath": "review-ledger.jsonl"
+}
