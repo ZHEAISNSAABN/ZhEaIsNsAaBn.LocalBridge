@@ -2,7 +2,7 @@
   "adopt": {
     "template": "full",
     "smell": "semi-smelly",
-    "decided_in": "2.4.0",
+    "decided_in": "2.5.0",
     "features": {
       "gitignore": true,
       "editorconfig": true,
@@ -14,7 +14,10 @@
       "lockfiles": true,
       "docs": true,
       "style-guide": true,
-      "skill-install": true
+      "skill-install": true,
+      "legacy-warn": false,
+      "package-profile": false,
+      "python-types": false
     }
   }
 }

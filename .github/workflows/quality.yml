@@ -14,7 +14,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install pinned SlopThreshold
-        run: pip install "slopthreshold==2.4.0" "ruff==0.17.7"
+        run: pip install "slopthreshold==2.5.0" "ruff==0.17.7"
       - name: zh check
         run: zh check --skip ci,drift # ci/drift gates assume .NET/Sonar surface; see PR notes
       - name: Unit tests

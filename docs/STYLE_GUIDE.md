@@ -1,4 +1,4 @@
-# <Library> — Style Guide
+# <Project> — Style Guide
 
 This project adopts the Generalized Style Guide v2.3.3. Project rules below
 add to it. Overrides and bypasses of generalized rules are listed under
@@ -6,42 +6,25 @@ add to it. Overrides and bypasses of generalized rules are listed under
 
 ## Project facts
 
-- **Packages:** <package IDs this repo publishes>
-- **Targets:** <for example net8.0;net10.0>
-- **Feed:** <GitHub Packages / nuget.org; publishing flow>
-- **AOT stance (ST-PERF-04):** <trim/AOT compatible: yes/no, IsAotCompatible>
+- **Packages:** <package names this repo publishes, or "none - application">
+- **Python:** <supported versions, e.g. 3.11+; where declared>
+- **Layout:** <src layout or flat; entry points>
+- **Feed:** <PyPI / private index; publishing flow>
 
 ## Project rules
 
-- **Public API:** SemVer per package (ST-BUILD-05). Breaking changes only
-  in a major version; deprecate first with `[Obsolete]` naming the
-  replacement and removal version.
-- **Dependencies:** <which house packages this library consumes; anything
-  deliberately not consumed goes in the overrides section as BYPASS-LIB>
-- **Compatibility:** <supported framework versions and how long old majors
-  receive fixes>
-- **Docs:** every public member carries XML docs (ST-FMT-10, error in
-  this repo); README and CHANGELOG ship with every package.
-
-## Working in adopted code
-
-- Touchpoints on grandfathered code are additive-only. Reuse by
-  duplication first; extracting shared code from grandfathered
-  files needs explicit approval recorded here.
-- Mirrored copies (for example a copied test project beside the
-  original) carry a byte-parity assertion test, or they drift.
-- Package versions live in `Directory.Packages.props` (central
-  management). Inline `PackageReference` versions are migration
-  debt: `zh adopt --migrate-cpm` centralizes them.
+- **Public API:** SemVer per package; `__init__.py` re-exports are the
+  public surface, removals are breaking.
+- **Dependencies:** <runtime dependencies and why each earns its place;
+  anything deliberately not consumed goes in overrides as BYPASS-LIB>
+- **Typing:** annotations on public functions; external dicts/JSON are
+  parsed into typed objects at the boundary, never passed raw.
+- **Errors:** <exceptions or result values for expected failures; the
+  boundary where each is converted>
+- **Tests:** unittest style, `assertEqual(actual, expected)`; a bug fix
+  ships with a regression test that fails before the fix.
+- **Docs:** README and CHANGELOG ship with every package release.
 
 ## Generalized guide overrides
 
-<!-- No tags yet. Add OVERRIDE (DEFAULT rules), BYPASS (REQUIRED rules,
-     with approver and review date) or BYPASS-LIB (one package) lines
-     here. Validate with the bypass-tag validator before merging. -->
-
-## Open decisions
-
-| # | Question | Default until decided |
-|---|---|---|
-| 1 | <question> | <default> |
+<!-- OVERRIDE ST-XXX-00 reason="..." -->
