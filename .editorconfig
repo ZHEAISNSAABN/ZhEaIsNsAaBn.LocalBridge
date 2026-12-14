@@ -1,6 +1,6 @@
-# SlopThreshold adoption (zh 2.4.0, full x semi-smelly) - Python repo trim:
-# universal + Python sections only; .NET analyzer severities from the
-# generated pack were removed as inapplicable to this repository.
+# SlopThreshold Python adoption: universal + Python sections only.
+# .NET analyzer severities are not written into Python repos;
+# ruff.toml is the layer-1 lint contract.
 
 root = true
 
@@ -13,9 +13,9 @@ indent_style = space
 indent_size = 4
 tab_width = 4
 
-[*.{yml,yaml,json,md,toml}]
+[*.{yml,yaml,json,md}]
 indent_size = 2
 
 [*.py]
 indent_size = 4
-max_line_length = 100
+max_line_length = 120
