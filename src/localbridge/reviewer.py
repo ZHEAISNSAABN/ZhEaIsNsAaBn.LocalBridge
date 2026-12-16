@@ -208,6 +208,9 @@ TEMPLATES = {
 TOOL_REGISTRY = [
     {"name": "git-read", "kind": "read"},
     {"name": "verify", "kind": "verify", "templates": sorted(TEMPLATES)},
+    {"name": "mcp-read", "kind": "read",
+     "templates": ["tables", "columns", "row-count", "sample-rows",
+                   "migration-history", "free-select(approved)"]},
     {"name": "evidence-pack", "kind": "read"},
     {"name": "verdict", "kind": "compute"},
     {"name": "ledger-read", "kind": "read"},
@@ -242,11 +245,14 @@ def parse_counts(check: str, output: str) -> dict:
 
 
 class Reviewer:
-    def __init__(self, bridge, policy: Policy, ledger_path: Path | None):
+    def __init__(self, bridge, policy: Policy, ledger_path: Path | None,
+                 mcp_config=None):
         self.bridge = bridge
         self.policy = policy
         self.ledger_path = ledger_path
-        self.audit: list[dict] = list(policy.audit)
+        from .mcp_client import McpConfig
+        self.mcp = mcp_config if mcp_config is not None else McpConfig(None)
+        self.audit: list[dict] = list(policy.audit) + list(self.mcp.audit)
 
     # -- verify ------------------------------------------------------------
     def verify(self, root_id: str | None, checks: list,
@@ -331,7 +337,8 @@ class Reviewer:
     def evidence_pack(self, root_id: str | None, correlation_id: str,
                       rev: str | None = None, scope: str = "both",
                       oracle_version: str = ORACLE_VERSION_DEFAULT,
-                      verify_results: dict | None = None) -> dict:
+                      verify_results: dict | None = None,
+                      mcp_evidence: list | None = None) -> dict:
         if rev:
             diff = self.bridge.show(root_id, rev, "patch")
             changed = diff["files"]
@@ -374,6 +381,7 @@ class Reviewer:
             "excludedSecretFiles": sorted(set(excluded)),
             "deniedContentFiles": sorted(set(denied)),
             "verify": verify_results,
+            "mcpEvidence": mcp_evidence or [],
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
         pack["packHash"] = self._seal(pack)
@@ -396,7 +404,9 @@ class Reviewer:
                    loop_count: int = 0,
                    oracle_version: str = ORACLE_VERSION_DEFAULT,
                    hassan_minutes: float | None = None,
-                   correlation_id: str | None = None) -> dict:
+                   correlation_id: str | None = None,
+                   mcp_requests: list | None = None,
+                   repo_mcp_config: dict | None = None) -> dict:
         if not isinstance(loop_count, int) or isinstance(loop_count, bool) \
                 or loop_count < 0:
             raise self.bridge_error(400, "bad_loop_count",
@@ -404,9 +414,12 @@ class Reviewer:
         correlation_id = correlation_id or new_correlation_id()
         started_at = time.strftime("%Y-%m-%dT%H:%M:%S%z")
         verify = self.verify(root_id, checks, correlation_id)
+        mcp_evidence = self._run_mcp_requests(mcp_requests, correlation_id,
+                                              repo_mcp_config)
         pack = self.evidence_pack(root_id, correlation_id, rev=rev,
                                   scope=scope, oracle_version=oracle_version,
-                                  verify_results=verify)
+                                  verify_results=verify,
+                                  mcp_evidence=mcp_evidence)
         findings, reasons = [], []
         statuses = [c["status"] for c in verify["checks"]]
         for c in verify["checks"]:
@@ -418,9 +431,20 @@ class Reviewer:
                 reasons.append(f"{c['check']}: {c['reason']}")
         if pack["truncated"]:
             reasons.append("evidence pack truncated; verdict would be partial")
+        for ev in mcp_evidence:
+            if ev["status"] != "ok":
+                reasons.append(
+                    f"evidence unavailable: {ev['serverId']} "
+                    f"({ev.get('template') or 'free-select'}): {ev.get('reason')}")
+            elif ev.get("truncated"):
+                reasons.append(
+                    f"MCP evidence truncated by cap: {ev['serverId']} "
+                    f"({ev.get('template') or 'free-select'})")
         if "fail" in statuses:
             verdict = "fail"
-        elif "no-verdict" in statuses or pack["truncated"] or not statuses:
+        elif "no-verdict" in statuses or pack["truncated"] or not statuses \
+                or any(ev["status"] != "ok" or ev.get("truncated")
+                       for ev in mcp_evidence):
             verdict = "no-verdict"
             if not reasons:
                 reasons.append("no checks produced a verdict")
@@ -459,6 +483,16 @@ class Reviewer:
             "gateVersions": gate_versions,
             "loopCount": loop_count,
             "packHash": pack["packHash"],
+            "mcpCalls": [{"serverId": ev["serverId"],
+                          "template": ev.get("template"),
+                          "freeSelect": ev.get("freeSelect", False),
+                          "approvedBy": ev.get("approvedBy"),
+                          "status": ev["status"],
+                          "paramsHash": ev.get("paramsHash"),
+                          "rows": ev.get("rows"), "bytes": ev.get("bytes"),
+                          "durationMs": ev.get("durationMs"),
+                          "truncated": ev.get("truncated", False)}
+                         for ev in mcp_evidence],
             "checks": [{"check": c["check"], "status": c["status"],
                         "exitCode": c["exitCode"],
                         "durationMs": c["durationMs"],
@@ -475,6 +509,120 @@ class Reviewer:
         self.audit.append({"event": "verdict", "correlationId": correlation_id,
                            "verdict": verdict})
         return {"verdict": verdict_doc, "pack": pack, "ledgerEntry": ledger_entry}
+
+    # -- MCP read evidence ---------------------------------------------------
+    def _run_mcp_requests(self, requests, correlation_id, repo_mcp_config):
+        if not requests:
+            return []
+        if not isinstance(requests, list):
+            raise self.bridge_error(400, "bad_mcp_requests",
+                                    "mcpRequests must be a list")
+        caps, _, _ = self.mcp.lowered_view(repo_mcp_config)
+        evidence = []
+        for index, request in enumerate(requests):
+            if index >= caps["maxCallsPerReview"]:
+                evidence.append({
+                    "serverId": str(request.get("server", "?"))
+                    if isinstance(request, dict) else "?",
+                    "template": request.get("template")
+                    if isinstance(request, dict) else None,
+                    "status": "unavailable", "truncated": False,
+                    "reason": "per-review MCP call budget cap reached",
+                    "correlationId": correlation_id})
+                continue
+            evidence.append(self.mcp_query(request, correlation_id,
+                                           repo_mcp_config))
+        return evidence
+
+    def mcp_query(self, request, correlation_id: str,
+                  repo_mcp_config: dict | None = None) -> dict:
+        """One policy-gated read-only MCP query. Refusals are explicit."""
+        from .mcp_client import (McpRefused, StdioMcpClient,
+                                 build_template_sql, extract_text,
+                                 guard_free_select, _params_hash)
+        started = time.time()
+        if not isinstance(request, dict):
+            raise self.bridge_error(400, "bad_mcp_request",
+                                    "MCP request must be an object")
+        server_id = request.get("server")
+        template = request.get("template")
+        params = request.get("params") or {}
+        base = {"serverId": server_id, "template": template,
+                "freeSelect": template is None,
+                "correlationId": correlation_id, "untrusted": True,
+                "source": f"mcp:{server_id}", "truncated": False,
+                "paramsHash": _params_hash(params if isinstance(params, dict)
+                                           else {})}
+
+        def done(status, reason=None, text="", rows=None):
+            result = {**base, "status": status, "reason": reason,
+                      "text": text, "rows": rows,
+                      "bytes": len(text.encode("utf-8", errors="replace")),
+                      "durationMs": round((time.time() - started) * 1000)}
+            self.audit.append({"event": "mcp_query",
+                               "correlationId": correlation_id,
+                               "serverId": server_id, "template": template,
+                               "status": status,
+                               "paramsHash": base["paramsHash"]})
+            return result
+
+        caps, disabled, repo_audit = self.mcp.lowered_view(repo_mcp_config)
+        self.audit.extend(repo_audit)
+        if not self.policy.effective["enabled"]:
+            return done("unavailable", "reviewer disabled by config")
+        if not caps["enabled"]:
+            return done("unavailable",
+                        self.mcp.config_error or "MCP disabled by config")
+        server = self.mcp.servers.get(server_id)
+        if server is None:
+            return done("refused", f"server not allowlisted: {server_id}")
+        if not server["enabled"] or server_id in disabled:
+            return done("unavailable", f"server disabled: {server_id}")
+        try:
+            if template is not None:
+                sql = build_template_sql(server["kind"], template, params,
+                                         caps["maxRows"])
+            else:
+                approved_by = request.get("approvedBy")
+                if not isinstance(approved_by, str) or not approved_by.strip():
+                    return done("refused",
+                                "free SELECT requires explicit per-review "
+                                "approval (approvedBy)")
+                base["approvedBy"] = approved_by
+                sql = guard_free_select(server["kind"], request.get("sql"),
+                                        caps["maxRows"])
+        except McpRefused as exc:
+            return done("refused", str(exc))
+        try:
+            with StdioMcpClient(server, caps["maxSeconds"]) as client:
+                tools = {t.get("name") for t in client.list_tools()}
+                if "query" not in tools:
+                    return done("unavailable",
+                                "MCP server does not expose a query tool")
+                result = client.call_tool("query", {"sql": sql})
+        except McpRefused as exc:
+            return done("unavailable", str(exc))
+        except OSError as exc:
+            return done("unavailable", f"could not start MCP server: {exc}")
+        text, is_error = extract_text(result)
+        text = redact(text)
+        lines = text.splitlines()
+        truncated = False
+        if len(lines) > caps["maxRows"] + 1:
+            lines = lines[:caps["maxRows"] + 1]
+            truncated = True
+        text = "\n".join(lines)
+        encoded = text.encode("utf-8", errors="replace")
+        if len(encoded) > caps["maxBytes"]:
+            text = encoded[:caps["maxBytes"]].decode("utf-8", errors="replace")
+            truncated = True
+        if truncated:
+            text += "\n[truncated: MCP cap reached]"
+        out = done("error" if is_error else "ok",
+                   text.splitlines()[0][:200] if is_error and text else None,
+                   text, rows=max(0, len(lines) - 1) if lines else 0)
+        out["truncated"] = truncated
+        return out
 
     def _append_ledger(self, entry: dict) -> None:
         if self.ledger_path is None:
