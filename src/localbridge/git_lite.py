@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 LOG_MAX_N = 20
 LOG_BODY_MAX_CHARS = 2000
 REV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$")
@@ -590,7 +590,9 @@ def make_handler(bridge: GitBridge):
                     payload = {"tools": TOOL_REGISTRY}
                 elif parsed.path == "/review/policy":
                     self.require_enabled()
-                    payload = bridge.require_reviewer().policy.public()
+                    reviewer = bridge.require_reviewer()
+                    payload = reviewer.policy.public()
+                    payload["mcp"] = reviewer.mcp.public()
                 elif parsed.path == "/review/ledger":
                     self.require_enabled()
                     try:
@@ -649,7 +651,7 @@ def make_handler(bridge: GitBridge):
                     self.require_enabled()
                     payload = bridge.check_ignore(first(query, "root"),
                                                   body_in.get("paths"))
-                elif parsed.path in ("/review/verify", "/review/pack", "/review/run"):
+                elif parsed.path in ("/review/verify", "/review/pack", "/review/run", "/review/mcp"):
                     self.require_enabled()
                     reviewer = bridge.require_reviewer()
                     from .reviewer import ORACLE_VERSION_DEFAULT, new_correlation_id
@@ -659,7 +661,11 @@ def make_handler(bridge: GitBridge):
                                           "correlationId must be a short string")
                     root_id = body_in.get("root") or first(query, "root")
                     oracle = body_in.get("oracleVersion") or ORACLE_VERSION_DEFAULT
-                    if parsed.path == "/review/verify":
+                    if parsed.path == "/review/mcp":
+                        payload = reviewer.mcp_query(
+                            body_in.get("request") or body_in, correlation,
+                            repo_mcp_config=body_in.get("repoMcpConfig"))
+                    elif parsed.path == "/review/verify":
                         payload = reviewer.verify(root_id, body_in.get("checks"),
                                                   correlation)
                     elif parsed.path == "/review/pack":
@@ -675,7 +681,9 @@ def make_handler(bridge: GitBridge):
                             loop_count=body_in.get("loopCount", 0),
                             oracle_version=oracle,
                             hassan_minutes=body_in.get("hassanMinutes"),
-                            correlation_id=correlation)
+                            correlation_id=correlation,
+                            mcp_requests=body_in.get("mcpRequests"),
+                            repo_mcp_config=body_in.get("repoMcpConfig"))
                 else:
                     raise BridgeError(404, "not_found", "unknown endpoint")
                 body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -787,11 +795,13 @@ def main(argv: list[str]) -> int:
     enabled = not args.disabled and os.environ.get("LOCALBRIDGE_ENABLED", "1") != "0"
     config = load_config(args)
     roots = load_roots(args, config)
+    from .mcp_client import McpConfig
     from .reviewer import Policy, Reviewer
     ledger = Path(args.ledger) if args.ledger else Path(
         config.get("ledgerPath") or "review-ledger.jsonl")
     bridge = GitBridge(roots, allowed, enabled)
-    bridge.reviewer = Reviewer(bridge, Policy(config.get("reviewer")), ledger)
+    bridge.reviewer = Reviewer(bridge, Policy(config.get("reviewer")), ledger,
+                               mcp_config=McpConfig(config.get("mcp")))
     server = ThreadingHTTPServer((args.bind, args.port), make_handler(bridge))
     print(
         json.dumps(

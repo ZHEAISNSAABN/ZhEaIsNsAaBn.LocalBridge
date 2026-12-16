@@ -77,6 +77,12 @@ built-in ceiling or enable write/shell access; escalation attempts are
 clamped/ignored and written to the policy audit. Unknown keys or malformed
 values fail closed: the reviewer is disabled and verdicts say why.
 
+## MCP read evidence
+
+Policy-gated read-only database evidence via stdio MCP servers
+(SQL Server first, PostgreSQL same shape): templates by default, free
+SELECT only with explicit per-review approval. See [MCP.md](MCP.md).
+
 ## Safety
 
 Allowlisted roots only; secret-pattern files denied; outputs redacted and
