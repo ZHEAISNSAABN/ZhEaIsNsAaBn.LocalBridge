@@ -134,6 +134,39 @@ class McpProbeTest(unittest.TestCase):
         with self.assertRaises(mc.McpRefused):
             mc.build_template_sql("sqlserver", "nope", {}, 10)
 
+    def test_template_identifiers_dialect_quoted(self):
+        params = {"schema": "sales", "table": "Orders"}
+        self.assertEqual(
+            mc.build_template_sql("sqlserver", "row-count", params, 10),
+            "SELECT COUNT(*) AS row_count FROM [sales].[Orders]")
+        self.assertEqual(
+            mc.build_template_sql("postgres", "row-count", params, 10),
+            'SELECT COUNT(*) AS row_count FROM "sales"."Orders"')
+        self.assertEqual(
+            mc.build_template_sql("sqlserver", "sample-rows", params, 10),
+            "SELECT TOP (10) * FROM [sales].[Orders]")
+        self.assertEqual(
+            mc.build_template_sql("postgres", "sample-rows", params, 10),
+            'SELECT * FROM "sales"."Orders" LIMIT 10')
+
+    def test_columns_literals_quote_doubled(self):
+        sql = mc.build_template_sql(
+            "sqlserver", "columns", {"schema": "dbo", "table": "Orders"}, 10)
+        self.assertIn("TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'Orders'", sql)
+        sql = mc.build_template_sql(
+            "postgres", "columns", {"schema": "public", "table": "orders"}, 10)
+        self.assertIn("table_schema = 'public' AND table_name = 'orders'", sql)
+
+    def test_quoting_helpers_escape_closing_quote(self):
+        # Defense in depth: helpers neutralize hostile input even though
+        # IDENT_RE validation refuses it before construction.
+        self.assertEqual(mc.quote_identifier("sqlserver", "a]b"), "[a]]b]")
+        self.assertEqual(mc.quote_identifier("postgres", 'a"b'), '"a""b"')
+        self.assertEqual(mc.quote_literal("a'b"), "'a''b'")
+        with self.assertRaises(mc.McpRefused):
+            mc.build_template_sql("sqlserver", "row-count",
+                                  {"table": "a]b"}, 10)
+
     def test_bundled_server_refuses_write_and_unavailable_cli(self):
         from localbridge import sql_mcp_server as sms
         text, is_error = sms.run_query("DELETE FROM x")
