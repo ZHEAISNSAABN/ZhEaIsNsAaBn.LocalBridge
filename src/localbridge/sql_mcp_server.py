@@ -42,26 +42,31 @@ def _argv(sql: str) -> list[str] | None:
         exe = shutil.which("sqlcmd")
         if not exe or not server or not name:
             return None
-        argv = [exe, "-S", server, "-d", name, "-b", "-W", "-s", "\t",
-                "-Q", sql]
+        # Executable first, then flags in order; password stays in
+        # SQLCMDPASSWORD (read by sqlcmd itself), never in argv.
+        argv = [exe, "-S", server, "-d", name]
         if user:
-            argv[5:5] = ["-U", user]
+            argv += ["-U", user]
         else:
-            argv[5:5] = ["-E"]  # trusted connection, no password anywhere
+            argv.append("-E")  # trusted connection, no password anywhere
+        argv += ["-b", "-W", "-s", "\t", "-Q", sql]
         return argv
     if kind == "postgres":
         exe = shutil.which("psql")
         if not exe or not name:
             return None
-        argv = [exe, "-d", name, "-v", "ON_ERROR_STOP=1", "-A", "-F", "\t",
-                "-c", sql]
+        # Executable first, then flags in order; password stays in
+        # PGPASSWORD (read by psql itself), never in argv.
+        argv = [exe]
         if server:
-            argv[1:1] = ["-h", server]
+            argv += ["-h", server]
         port = os.environ.get("LOCALBRIDGE_DB_PORT", "")
         if port:
-            argv[1:1] = ["-p", port]
+            argv += ["-p", port]
         if user:
-            argv[1:1] = ["-U", user]
+            argv += ["-U", user]
+        argv += ["-d", name, "-v", "ON_ERROR_STOP=1", "-A", "-F", "\t",
+                 "-c", sql]
         return argv
     return None
 
