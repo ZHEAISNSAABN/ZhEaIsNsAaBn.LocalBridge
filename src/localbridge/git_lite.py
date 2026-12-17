@@ -63,6 +63,7 @@ STATUS_MAX_FILES = 500
 DIFF_MAX_BYTES = 65536
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 GIT_TIMEOUT_SECONDS = 20
+MAX_REQUEST_BODY_BYTES = 1048576
 
 
 class BridgeError(Exception):
@@ -71,6 +72,28 @@ class BridgeError(Exception):
         self.status = status
         self.reason = reason
         self.message = message
+
+
+def parse_content_length(value: str | None) -> int:
+    """Validate Content-Length before any body read.
+
+    A negative length must never reach rfile.read(): read(-1) reads until
+    EOF, unbounded, bypassing the 1 MB cap. Malformed values are a typed
+    400, oversize a 413; neither reads a single body byte.
+    """
+    if value is None or not value.strip():
+        return 0
+    try:
+        length = int(value)
+    except ValueError:
+        raise BridgeError(400, "bad_content_length",
+                          "Content-Length must be an integer") from None
+    if length < 0:
+        raise BridgeError(400, "bad_content_length",
+                          "Content-Length must not be negative")
+    if length > MAX_REQUEST_BODY_BYTES:
+        raise BridgeError(413, "too_large", "request body exceeds 1 MB")
+    return length
 
 
 class GitBridge:
@@ -637,9 +660,8 @@ def make_handler(bridge: GitBridge):
                 self.require_source()
                 parsed = urlparse(self.path)
                 query = parse_qs(parsed.query)
-                length = int(self.headers.get("Content-Length") or 0)
-                if length > 1048576:
-                    raise BridgeError(413, "too_large", "request body exceeds 1 MB")
+                length = parse_content_length(
+                    self.headers.get("Content-Length"))
                 raw = self.rfile.read(length) if length else b"{}"
                 try:
                     body_in = json.loads(raw.decode("utf-8"))

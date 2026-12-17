@@ -46,6 +46,17 @@ BANNED_SQL_RE = re.compile(
     r"(?i)\b(insert|update|delete|merge|drop|alter|create|truncate|exec|"
     r"execute|grant|revoke|backup|restore|shutdown|into|openrowset|"
     r"opendatasource|xp_\w+|sp_\w+|copy|vacuum|call|do)\b")
+# A caller-supplied row cap is only trusted as a plain integer literal,
+# clamped to max_rows. Expressions, TOP PERCENT / WITH TIES and LIMIT ALL
+# can all exceed the cap, so they are refused rather than rewritten.
+TOP_START_RE = re.compile(r"(?i)\btop\b(?=\s*(?:\(|\d))")
+TOP_LITERAL_RE = re.compile(
+    r"(?i)\btop\s*(?:\(\s*\(?\s*(\d+)\s*\)?\s*\)|(\d+)(?![\d.]))"
+    r"(\s*percent\b|\s*with\s+ties\b)?")
+LIMIT_START_RE = re.compile(r"(?i)\blimit\b")
+LIMIT_LITERAL_RE = re.compile(
+    r"(?i)\blimit\s+(?:\(\s*\(?\s*(\d+)\s*\)?\s*\)|(\d+))"
+    r"(?![\d.])(?!\s*[-+*/%<>=])")
 
 
 class McpRefused(Exception):
@@ -111,6 +122,38 @@ def build_template_sql(kind: str, template: str, params: dict,
 TEMPLATES = ["tables", "columns", "row-count", "sample-rows", "migration-history"]
 
 
+def _clamp_top(text: str, max_rows: int) -> str:
+    """Clamp every TOP literal to max_rows; refuse non-literal TOP."""
+    for start in TOP_START_RE.finditer(text):
+        match = TOP_LITERAL_RE.match(text, start.start())
+        if match is None or match.group(3):
+            raise McpRefused(
+                "TOP must be a plain integer literal "
+                "(no PERCENT, WITH TIES, or expressions)")
+    return TOP_LITERAL_RE.sub(
+        lambda m: "TOP (%d)" % min(int(m.group(1) or m.group(2)), max_rows),
+        text)
+
+
+def _clamp_limit(text: str, max_rows: int) -> tuple[str, bool]:
+    """Clamp every LIMIT literal; also report a depth-0 (outer) LIMIT.
+
+    An inner LIMIT (subquery) does not cap the outer result, so the caller
+    still appends an outer LIMIT when none exists at parenthesis depth 0.
+    """
+    has_outer = False
+    for start in LIMIT_START_RE.finditer(text):
+        if LIMIT_LITERAL_RE.match(text, start.start()) is None:
+            raise McpRefused("LIMIT must be a plain integer literal")
+        prefix = text[:start.start()]
+        if prefix.count("(") == prefix.count(")"):
+            has_outer = True
+    clamped = LIMIT_LITERAL_RE.sub(
+        lambda m: "LIMIT %d" % min(int(m.group(1) or m.group(2)), max_rows),
+        text)
+    return clamped, has_outer
+
+
 def guard_free_select(kind: str, sql, max_rows: int) -> str:
     """Single read-only SELECT or refusal. Fail closed on anything clever."""
     if not isinstance(sql, str) or not sql.strip():
@@ -127,12 +170,19 @@ def guard_free_select(kind: str, sql, max_rows: int) -> str:
     banned = BANNED_SQL_RE.search(text)
     if banned:
         raise McpRefused(f"banned keyword in free SELECT: {banned.group(1)}")
-    if kind == "sqlserver" and not re.search(r"(?i)\btop\s*\(", text):
-        text = re.sub(r"(?i)^select\s+(distinct\s+)?",
-                      lambda m: "SELECT " + (m.group(1) or "") +
-                      "TOP (%d) " % max_rows, text, count=1)
-    if kind == "postgres" and not re.search(r"(?i)\blimit\s+\d+", text):
-        text = text + " LIMIT %d" % max_rows
+    if kind == "sqlserver":
+        text = _clamp_top(text, max_rows)
+        # An inner (subquery) TOP does not cap the outer result: only a TOP
+        # directly after SELECT [DISTINCT|ALL] counts as the outer cap.
+        if not re.match(r"(?i)^select\s+(distinct\s+|all\s+)?"
+                        r"top\b(?=\s*(?:\(|\d))", text):
+            text = re.sub(r"(?i)^select\s+(distinct\s+|all\s+)?",
+                          lambda m: "SELECT " + (m.group(1) or "") +
+                          "TOP (%d) " % max_rows, text, count=1)
+    if kind == "postgres":
+        text, has_outer_limit = _clamp_limit(text, max_rows)
+        if not has_outer_limit:
+            text = text + " LIMIT %d" % max_rows
     return text
 
 
