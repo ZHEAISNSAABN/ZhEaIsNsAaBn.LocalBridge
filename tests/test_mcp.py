@@ -206,5 +206,81 @@ class SqlArgvTest(unittest.TestCase):
             "-b", "-W", "-s", "\t", "-Q", "SELECT 1"])
 
 
+
+class FreeSelectCapClampTest(unittest.TestCase):
+    """B2/B6: an existing TOP/LIMIT must be clamped to max_rows, not trusted."""
+
+    def test_sqlserver_parenthesized_top_clamped(self):
+        out = mc.guard_free_select(
+            "sqlserver", "SELECT TOP (999999) Id FROM dbo.Claims", 100)
+        self.assertEqual(out, "SELECT TOP (100) Id FROM dbo.Claims")
+
+    def test_sqlserver_bare_top_clamped(self):
+        out = mc.guard_free_select(
+            "sqlserver", "SELECT TOP 999999 Id FROM dbo.Claims", 100)
+        self.assertEqual(out, "SELECT TOP (100) Id FROM dbo.Claims")
+
+    def test_sqlserver_top_below_cap_preserved(self):
+        out = mc.guard_free_select(
+            "sqlserver", "SELECT TOP (5) Id FROM dbo.Claims", 100)
+        self.assertEqual(out, "SELECT TOP (5) Id FROM dbo.Claims")
+
+    def test_sqlserver_inner_top_does_not_replace_outer_cap(self):
+        out = mc.guard_free_select(
+            "sqlserver",
+            "SELECT * FROM dbo.Claims c JOIN "
+            "(SELECT TOP (999999) Id FROM dbo.Other) o ON o.Id = c.Id",
+            100)
+        self.assertTrue(out.startswith("SELECT TOP (100) * FROM"), out)
+        self.assertIn("(SELECT TOP (100) Id", out)
+
+    def test_sqlserver_column_named_top_still_capped(self):
+        out = mc.guard_free_select("sqlserver", "SELECT top FROM dbo.Claims", 100)
+        self.assertEqual(out, "SELECT TOP (100) top FROM dbo.Claims")
+
+    def test_sqlserver_top_percent_refused(self):
+        with self.assertRaises(mc.McpRefused):
+            mc.guard_free_select(
+                "sqlserver", "SELECT TOP (100) PERCENT Id FROM dbo.Claims", 100)
+
+    def test_sqlserver_top_expression_refused(self):
+        with self.assertRaises(mc.McpRefused):
+            mc.guard_free_select(
+                "sqlserver", "SELECT TOP (100 + 999999) Id FROM dbo.Claims", 100)
+
+    def test_postgres_limit_clamped(self):
+        out = mc.guard_free_select(
+            "postgres", "SELECT id FROM claims LIMIT 999999", 100)
+        self.assertEqual(out, "SELECT id FROM claims LIMIT 100")
+
+    def test_postgres_parenthesized_limit_clamped(self):
+        out = mc.guard_free_select(
+            "postgres", "SELECT id FROM claims LIMIT (999999)", 100)
+        self.assertEqual(out, "SELECT id FROM claims LIMIT 100")
+
+    def test_postgres_limit_below_cap_preserved(self):
+        out = mc.guard_free_select(
+            "postgres", "SELECT id FROM claims LIMIT 5", 100)
+        self.assertEqual(out, "SELECT id FROM claims LIMIT 5")
+
+    def test_postgres_inner_limit_does_not_replace_outer_cap(self):
+        out = mc.guard_free_select(
+            "postgres",
+            "SELECT * FROM claims c JOIN "
+            "(SELECT id FROM other LIMIT 999999) o ON o.id = c.id",
+            100)
+        self.assertIn("LIMIT 100) o", out)
+        self.assertTrue(out.endswith("LIMIT 100"), out)
+
+    def test_postgres_limit_all_refused(self):
+        with self.assertRaises(mc.McpRefused):
+            mc.guard_free_select(
+                "postgres", "SELECT id FROM claims LIMIT ALL", 100)
+
+    def test_postgres_limit_expression_refused(self):
+        with self.assertRaises(mc.McpRefused):
+            mc.guard_free_select(
+                "postgres", "SELECT id FROM claims LIMIT 100 + 999999", 100)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
