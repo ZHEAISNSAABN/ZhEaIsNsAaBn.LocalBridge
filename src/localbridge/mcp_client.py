@@ -74,9 +74,30 @@ def validate_identifier(value, field: str) -> str:
     return value
 
 
+def quote_identifier(kind: str, identifier: str) -> str:
+    """Dialect-quote an identifier, doubling the closing quote character.
+
+    Safe construction, not a bound parameter: the MCP query tool carries
+    one SQL string (sqlcmd -Q / psql -c), so no parameter channel exists.
+    Identifiers are validated first (IDENT_RE); quoting is defense in
+    depth so a future validation change cannot reopen interpolation.
+    """
+    if kind == "sqlserver":
+        return "[" + identifier.replace("]", "]]") + "]"
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def quote_literal(value: str) -> str:
+    """Quote a string literal, doubling single quotes (safe construction,
+    not a bound parameter; see quote_identifier)."""
+    return "'" + value.replace("'", "''") + "'"
+
+
 def build_template_sql(kind: str, template: str, params: dict,
                        max_rows: int) -> str:
-    """Named read-only queries. Identifiers validated, never interpolated raw."""
+    """Named read-only queries. Identifiers validated, then dialect-quoted;
+    string values quote-doubled. Safe construction, not bound parameters:
+    the MCP query tool carries one SQL string, no parameter channel."""
     if not isinstance(params, dict):
         raise McpRefused("template params must be an object")
     schema = validate_identifier(params.get("schema", "dbo" if kind == "sqlserver"
@@ -100,22 +121,26 @@ def build_template_sql(kind: str, template: str, params: dict,
         if kind == "sqlserver":
             return ("SELECT TOP (%d) COLUMN_NAME, DATA_TYPE, IS_NULLABLE, "
                     "CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS "
-                    "WHERE TABLE_SCHEMA = '%s' AND TABLE_NAME = '%s' "
-                    "ORDER BY ORDINAL_POSITION" % (max_rows, schema, table))
+                    "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s "
+                    "ORDER BY ORDINAL_POSITION"
+                    % (max_rows, quote_literal(schema), quote_literal(table)))
         return ("SELECT column_name, data_type, is_nullable, "
                 "character_maximum_length FROM information_schema.columns "
-                "WHERE table_schema = '%s' AND table_name = '%s' "
-                "ORDER BY ordinal_position LIMIT %d" % (schema, table, max_rows))
+                "WHERE table_schema = %s AND table_name = %s "
+                "ORDER BY ordinal_position LIMIT %d"
+                % (quote_literal(schema), quote_literal(table), max_rows))
+    qualified = "%s.%s" % (quote_identifier(kind, schema),
+                           quote_identifier(kind, table))
     if template == "row-count":
-        return "SELECT COUNT(*) AS row_count FROM %s.%s" % (schema, table)
+        return "SELECT COUNT(*) AS row_count FROM %s" % qualified
     if template == "sample-rows":
         limit = params.get("limit", max_rows)
         if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
             raise McpRefused("limit must be a positive integer")
         limit = min(limit, max_rows)
         if kind == "sqlserver":
-            return "SELECT TOP (%d) * FROM %s.%s" % (limit, schema, table)
-        return "SELECT * FROM %s.%s LIMIT %d" % (schema, table, limit)
+            return "SELECT TOP (%d) * FROM %s" % (limit, qualified)
+        return "SELECT * FROM %s LIMIT %d" % (qualified, limit)
     raise McpRefused(f"unknown MCP template: {template}")
 
 
