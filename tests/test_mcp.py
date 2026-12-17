@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """MCP client probes (unittest, fake stdio server, no real database)."""
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from localbridge import mcp_client as mc  # noqa: E402
@@ -137,6 +139,71 @@ class McpProbeTest(unittest.TestCase):
         text, is_error = sms.run_query("DELETE FROM x")
         self.assertTrue(is_error)
         self.assertIn("refused", text)
+
+
+class SqlArgvTest(unittest.TestCase):
+    """argv[0] is the executable; flags follow in order; no password."""
+
+    def _argv(self, exe, env):
+        from localbridge import sql_mcp_server as sms
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(sms.shutil, "which", return_value=exe):
+            return sms._argv("SELECT 1")
+
+    def test_psql_argv_executable_first_full_config(self):
+        argv = self._argv("/usr/bin/psql", {
+            "LOCALBRIDGE_DB_KIND": "postgres",
+            "LOCALBRIDGE_DB_SERVER": "dbhost",
+            "LOCALBRIDGE_DB_NAME": "appdb",
+            "LOCALBRIDGE_DB_USER": "reader",
+            "LOCALBRIDGE_DB_PORT": "5433",
+            "PGPASSWORD": SECRET,
+        })
+        self.assertEqual(argv[0], "/usr/bin/psql")
+        self.assertEqual(argv, [
+            "/usr/bin/psql", "-h", "dbhost", "-p", "5433",
+            "-U", "reader", "-d", "appdb", "-v", "ON_ERROR_STOP=1",
+            "-A", "-F", "\t", "-c", "SELECT 1"])
+        self.assertNotIn(SECRET, argv)
+
+    def test_psql_argv_partial_config(self):
+        argv = self._argv("/usr/bin/psql", {
+            "LOCALBRIDGE_DB_KIND": "postgres",
+            "LOCALBRIDGE_DB_SERVER": "",
+            "LOCALBRIDGE_DB_NAME": "appdb",
+            "LOCALBRIDGE_DB_USER": "",
+            "LOCALBRIDGE_DB_PORT": "",
+        })
+        self.assertEqual(argv[0], "/usr/bin/psql")
+        self.assertEqual(argv, [
+            "/usr/bin/psql", "-d", "appdb", "-v", "ON_ERROR_STOP=1",
+            "-A", "-F", "\t", "-c", "SELECT 1"])
+
+    def test_sqlcmd_argv_executable_first_with_user(self):
+        argv = self._argv("/usr/bin/sqlcmd", {
+            "LOCALBRIDGE_DB_KIND": "sqlserver",
+            "LOCALBRIDGE_DB_SERVER": "dbhost",
+            "LOCALBRIDGE_DB_NAME": "appdb",
+            "LOCALBRIDGE_DB_USER": "reader",
+            "SQLCMDPASSWORD": SECRET,
+        })
+        self.assertEqual(argv[0], "/usr/bin/sqlcmd")
+        self.assertEqual(argv, [
+            "/usr/bin/sqlcmd", "-S", "dbhost", "-d", "appdb",
+            "-U", "reader", "-b", "-W", "-s", "\t", "-Q", "SELECT 1"])
+        self.assertNotIn(SECRET, argv)
+
+    def test_sqlcmd_argv_trusted_connection_without_user(self):
+        argv = self._argv("/usr/bin/sqlcmd", {
+            "LOCALBRIDGE_DB_KIND": "sqlserver",
+            "LOCALBRIDGE_DB_SERVER": "dbhost",
+            "LOCALBRIDGE_DB_NAME": "appdb",
+            "LOCALBRIDGE_DB_USER": "",
+        })
+        self.assertEqual(argv[0], "/usr/bin/sqlcmd")
+        self.assertEqual(argv, [
+            "/usr/bin/sqlcmd", "-S", "dbhost", "-d", "appdb", "-E",
+            "-b", "-W", "-s", "\t", "-Q", "SELECT 1"])
 
 
 if __name__ == "__main__":
