@@ -2,7 +2,7 @@
   "adopt": {
     "template": "full",
     "smell": "semi-smelly",
-    "decided_in": "2.5.0",
+    "decided_in": "2.9.0",
     "features": {
       "gitignore": true,
       "editorconfig": true,
